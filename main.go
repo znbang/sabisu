@@ -1,16 +1,21 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
-	"github.com/kardianos/service"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/debug"
+	"golang.org/x/sys/windows/svc/eventlog"
+	"golang.org/x/sys/windows/svc/mgr"
 )
-
-var logger service.Logger
 
 const Usage = `Windows Service Wrapper.
 
@@ -79,19 +84,200 @@ func getExeDir() (string, error) {
 	return filepath.Dir(exePath), nil
 }
 
-func getAbsPath(path string) (string, error) {
+func getAbsPath(path string, isService bool) (string, error) {
 	if filepath.IsAbs(path) {
 		return path, nil
 	}
 
-	if service.Interactive() {
+	if !isService {
 		return filepath.Abs(path)
-	} else {
-		exeDir, err := getExeDir()
-		if err != nil {
-			return "", err
+	}
+
+	exeDir, err := getExeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(exeDir, path), nil
+}
+
+func toMgrStartType(startType string) uint32 {
+	switch startType {
+	case StartTypeManual:
+		return mgr.StartManual
+	case StartTypeDisabled:
+		return mgr.StartDisabled
+	case StartTypeAuto:
+		return mgr.StartAutomatic
+	default:
+		return mgr.StartAutomatic
+	}
+}
+
+func installService(m *mgr.Mgr, config *Config, configAbsPath string) error {
+	exePath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+
+	s, err := m.OpenService(config.Service.Name)
+	if err == nil {
+		s.Close()
+		return fmt.Errorf("service %s already exists", config.Service.Name)
+	}
+
+	serviceType := uint32(windows.SERVICE_WIN32_OWN_PROCESS)
+	if config.Service.Interactive {
+		serviceType |= uint32(windows.SERVICE_INTERACTIVE_PROCESS)
+	}
+
+	displayName := config.Service.DisplayName
+	if displayName == "" {
+		displayName = config.Service.Name
+	}
+
+	mgrCfg := mgr.Config{
+		ServiceType: serviceType,
+		StartType:   toMgrStartType(config.Service.StartType),
+		DisplayName: displayName,
+		Description: config.Service.Description,
+	}
+
+	s, err = m.CreateService(config.Service.Name, exePath, mgrCfg, "-s", configAbsPath)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	if err := eventlog.InstallAsEventCreate(config.Service.Name, eventlog.Error|eventlog.Warning|eventlog.Info); err != nil {
+		if !strings.Contains(err.Error(), "registry key already exists") {
+			log.Printf("install eventlog source warning: %v", err)
 		}
-		return filepath.Join(exeDir, path), nil
+	}
+
+	return nil
+}
+
+func uninstallService(m *mgr.Mgr, name string) error {
+	s, err := m.OpenService(name)
+	if err != nil {
+		return fmt.Errorf("service %s is not installed: %w", name, err)
+	}
+	defer s.Close()
+
+	if err := s.Delete(); err != nil {
+		return err
+	}
+
+	if err := eventlog.Remove(name); err != nil {
+		log.Printf("remove eventlog source warning: %v", err)
+	}
+
+	return nil
+}
+
+func startService(m *mgr.Mgr, name string) error {
+	s, err := m.OpenService(name)
+	if err != nil {
+		return fmt.Errorf("could not access service %s: %w", name, err)
+	}
+	defer s.Close()
+
+	if err := s.Start(); err != nil {
+		return fmt.Errorf("could not start service %s: %w", name, err)
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		status, err := s.Query()
+		if err != nil {
+			return fmt.Errorf("could not query service %s status: %w", name, err)
+		}
+		if status.State == svc.Running {
+			return nil
+		}
+		if status.State == svc.Stopped {
+			if status.Win32ExitCode == uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR) {
+				return fmt.Errorf("service %s stopped during start with service-specific exit code %d", name, status.ServiceSpecificExitCode)
+			}
+			if status.Win32ExitCode != 0 {
+				return fmt.Errorf("service %s stopped during start with win32 exit code %d", name, status.Win32ExitCode)
+			}
+			return fmt.Errorf("service %s stopped during start", name)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timeout waiting for service %s to start", name)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+func stopServiceAndWait(m *mgr.Mgr, name string, timeout time.Duration) error {
+	s, err := m.OpenService(name)
+	if err != nil {
+		return fmt.Errorf("could not access service %s: %w", name, err)
+	}
+	defer s.Close()
+
+	status, err := s.Query()
+	if err != nil {
+		return fmt.Errorf("could not query service %s: %w", name, err)
+	}
+	if status.State == svc.Stopped {
+		return nil
+	}
+
+	if status.State != svc.StopPending {
+		if _, err = s.Control(svc.Stop); err != nil {
+			return fmt.Errorf("could not send stop control to %s: %w", name, err)
+		}
+	}
+
+	deadline := time.Now().Add(timeout)
+	for {
+		status, err = s.Query()
+		if err != nil {
+			return fmt.Errorf("could not query service %s status: %w", name, err)
+		}
+		if status.State == svc.Stopped {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timeout waiting for service %s to stop", name)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	if status.Win32ExitCode == uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR) {
+		return fmt.Errorf("service %s stopped with service-specific exit code %d", name, status.ServiceSpecificExitCode)
+	} else if status.Win32ExitCode != 0 {
+		return fmt.Errorf("service %s stopped with win32 exit code %d", name, status.Win32ExitCode)
+	}
+	return nil
+}
+
+func controlService(config *Config, configAbsPath string, action string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+
+	switch action {
+	case ActionInstall:
+		return installService(m, config, configAbsPath)
+	case ActionUninstall:
+		return uninstallService(m, config.Service.Name)
+	case ActionStart:
+		return startService(m, config.Service.Name)
+	case ActionStop:
+		return stopServiceAndWait(m, config.Service.Name, 30*time.Second)
+	case ActionRestart:
+		if err := stopServiceAndWait(m, config.Service.Name, 30*time.Second); err != nil {
+			return err
+		}
+		return startService(m, config.Service.Name)
+	default:
+		return fmt.Errorf("unknown action: %s", action)
 	}
 }
 
@@ -106,8 +292,13 @@ func main() {
 		showUsage()
 	}
 
+	isService, err := svc.IsWindowsService()
+	if err != nil {
+		log.Fatalf("failed to determine if running as service: %v", err)
+	}
+
 	// loading config
-	configAbsPath, err := getAbsPath(os.Args[2])
+	configAbsPath, err := getAbsPath(os.Args[2], isService)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -117,57 +308,43 @@ func main() {
 		log.Fatal(err)
 	}
 
-	svcConfig := &service.Config{
-		Name:        config.Service.Name,
-		DisplayName: config.Service.DisplayName,
-		Description: config.Service.Description,
-		Arguments:   []string{"-s", configAbsPath},
-		Option: service.KeyValue{
-			"Interactive": config.Service.Interactive,
-		},
-	}
-
-	switch config.Service.StartType {
-	case StartTypeManual:
-		svcConfig.Option[service.StartType] = service.ServiceStartManual
-	case StartTypeDisabled:
-		svcConfig.Option[service.StartType] = service.ServiceStartDisabled
-	case StartTypeAuto:
-		svcConfig.Option[service.StartType] = service.ServiceStartAutomatic
-	default:
-		svcConfig.Option[service.StartType] = service.ServiceStartAutomatic
-	}
-
-	prg := &program{
-		configPath: configAbsPath,
-	}
-	prg.exeDir, err = getExeDir()
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	s, err := service.New(prg, svcConfig)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	prg.config = config
-	prg.service = s
-
-	logger, err = s.Logger(nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
 	if action != "" {
-		if err := service.Control(s, action); err != nil {
+		if err := controlService(config, configAbsPath, action); err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
 
-	err = s.Run()
+	exeDir, err := getExeDir()
 	if err != nil {
-		_ = logger.Error(err)
+		log.Fatal(err)
+	}
+
+	prg := &program{
+		configPath: configAbsPath,
+		config:     config,
+		exeDir:     exeDir,
+		isService:  isService,
+	}
+
+	if isService {
+		elog, elErr := eventlog.Open(config.Service.Name)
+		if elErr == nil {
+			prg.elog = elog
+			defer elog.Close()
+		}
+		err = svc.Run(config.Service.Name, prg)
+		if err != nil {
+			prg.logEventError(err)
+		}
+		return
+	}
+
+	if err := debug.Run(config.Service.Name, prg); err != nil {
+		var errno syscall.Errno
+		if errors.As(err, &errno) && errno != 0 {
+			os.Exit(int(errno))
+		}
+		log.Fatal(err)
 	}
 }
