@@ -28,6 +28,10 @@ const (
 
 var _ svc.Handler = (*program)(nil)
 
+var sendCtrlBreak = func(pid uint32) error {
+	return windows.GenerateConsoleCtrlEvent(windows.CTRL_BREAK_EVENT, pid)
+}
+
 type program struct {
 	configPath string
 	config     *Config
@@ -236,7 +240,7 @@ func (p *program) stopChild(child *childProc, s chan<- svc.Status) error {
 	}
 
 	// Attempt graceful console Ctrl+Break first.
-	gracefulErr := windows.GenerateConsoleCtrlEvent(windows.CTRL_BREAK_EVENT, uint32(child.cmd.Process.Pid))
+	gracefulErr := sendCtrlBreak(uint32(child.cmd.Process.Pid))
 	if gracefulErr == nil {
 		if waitForExit(child.done, gracefulStopTimeout, s, &checkPoint, totalHint) {
 			return nil

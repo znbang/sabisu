@@ -175,18 +175,18 @@ func uninstallService(m *mgr.Mgr, name string) error {
 	return nil
 }
 
-func startService(m *mgr.Mgr, name string) error {
-	s, err := m.OpenService(name)
-	if err != nil {
-		return fmt.Errorf("could not access service %s: %w", name, err)
-	}
-	defer s.Close()
+type serviceClient interface {
+	Start(args ...string) error
+	Query() (svc.Status, error)
+	Control(c svc.Cmd) (svc.Status, error)
+}
 
+func startServiceStatus(s serviceClient, name string, timeout time.Duration) error {
 	if err := s.Start(); err != nil {
 		return fmt.Errorf("could not start service %s: %w", name, err)
 	}
 
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(timeout)
 	for {
 		status, err := s.Query()
 		if err != nil {
@@ -211,13 +211,17 @@ func startService(m *mgr.Mgr, name string) error {
 	}
 }
 
-func stopServiceAndWait(m *mgr.Mgr, name string, timeout time.Duration) error {
+func startService(m *mgr.Mgr, name string) error {
 	s, err := m.OpenService(name)
 	if err != nil {
 		return fmt.Errorf("could not access service %s: %w", name, err)
 	}
 	defer s.Close()
 
+	return startServiceStatus(s, name, 30*time.Second)
+}
+
+func stopServiceStatus(s serviceClient, name string, timeout time.Duration) error {
 	status, err := s.Query()
 	if err != nil {
 		return fmt.Errorf("could not query service %s: %w", name, err)
@@ -253,6 +257,16 @@ func stopServiceAndWait(m *mgr.Mgr, name string, timeout time.Duration) error {
 		return fmt.Errorf("service %s stopped with win32 exit code %d", name, status.Win32ExitCode)
 	}
 	return nil
+}
+
+func stopServiceAndWait(m *mgr.Mgr, name string, timeout time.Duration) error {
+	s, err := m.OpenService(name)
+	if err != nil {
+		return fmt.Errorf("could not access service %s: %w", name, err)
+	}
+	defer s.Close()
+
+	return stopServiceStatus(s, name, timeout)
 }
 
 func controlService(config *Config, configAbsPath string, action string) error {
