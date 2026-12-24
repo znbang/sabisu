@@ -65,7 +65,7 @@ func (p *program) initLogger() error {
 	if p.isService {
 		logPath := p.config.Log.Path
 		if logPath == "" {
-			logPath = "wrapper.log"
+			logPath = "sabisu.log"
 		}
 
 		logAbsPath, err := getAbsPath(logPath, p.isService)

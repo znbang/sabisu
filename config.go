@@ -58,7 +58,7 @@ func loadConfig(path string) (*Config, error) {
 			Interactive: false,
 		},
 		Log: LogInfo{
-			Path:      "wrapper.log",
+			Path:      "sabisu.log",
 			MaxBackup: 5,
 			MaxSize:   5,
 		},

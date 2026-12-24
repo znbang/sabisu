@@ -32,8 +32,8 @@ args = ["/c", "echo ok"]
 	if cfg.Service.Interactive {
 		t.Errorf("Interactive = true, want false")
 	}
-	if cfg.Log.Path != "wrapper.log" {
-		t.Errorf("Log.Path = %q, want %q", cfg.Log.Path, "wrapper.log")
+	if cfg.Log.Path != "sabisu.log" {
+		t.Errorf("Log.Path = %q, want %q", cfg.Log.Path, "sabisu.log")
 	}
 	if cfg.Log.MaxBackup != 5 {
 		t.Errorf("Log.MaxBackup = %d, want 5", cfg.Log.MaxBackup)
